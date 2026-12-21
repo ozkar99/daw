@@ -1,0 +1,14 @@
+[package]
+name = "audio-settings"
+description = "Audio backend, device discovery, and configuration abstractions."
+version = "0.1.0"
+edition = "2021"
+
+[features]
+jack = ["cpal/jack"]
+
+[dependencies]
+cpal = "0.15"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+azo = "0.6"

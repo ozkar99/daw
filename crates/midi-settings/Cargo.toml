@@ -1,0 +1,8 @@
+[package]
+name = "midi-settings"
+description = "MIDI port discovery and multi-select configuration abstractions."
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+midir = "0.10"

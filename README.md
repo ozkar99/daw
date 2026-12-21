@@ -30,7 +30,7 @@ As you can see from the awful grammar on this README it was fully writing by a h
 - [ ] ????
 - [ ] Profit
 
-## Design / Braindump
+## Philosophy / Design / Braindump
 
 The UI should follow an event-based architecture where every exposable UI element also contains an embedded trait at the top-level for either MCP or CLI control (which an agent can use).
 
