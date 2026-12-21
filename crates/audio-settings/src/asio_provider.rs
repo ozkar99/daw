@@ -4,13 +4,14 @@ use std::collections::BTreeSet;
 use std::f32::consts::TAU;
 use std::ffi::{c_long, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
-use std::thread;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use azo::driver::{Driver, Metadata, SafeHandle};
+use azo::driver::{Driver, Metadata};
 use azo::dto::ChannelId;
 use azo::sys::{Bool, Callbacks, MessageSelector, SampleType, Time};
+use azo::Host;
 
 use crate::meter::{InputMeterLevels, InputMonitorHandle};
 use crate::types::{
@@ -45,16 +46,36 @@ static ACTIVE_TONE: Mutex<Option<ActiveTone>> = Mutex::new(None);
 static ACTIVE_MONITOR: Mutex<Option<ActiveMonitor>> = Mutex::new(None);
 static ASIO_LOCK: Mutex<()> = Mutex::new(());
 
+struct ActiveToneWorker {
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    worker: JoinHandle<()>,
+}
+
+static ACTIVE_TONE_WORKER: Mutex<Option<ActiveToneWorker>> = Mutex::new(None);
+
+pub fn stop_test_tone() {
+    let prev = ACTIVE_TONE_WORKER.lock().ok().and_then(|mut g| g.take());
+    if let Some(active) = prev {
+        let (lock, cvar) = &*active.cancel;
+        if let Ok(mut cancelled) = lock.lock() {
+            *cancelled = true;
+            cvar.notify_all();
+        }
+        let _ = active.worker.join();
+    }
+}
+
 pub fn list_devices() -> Result<Vec<DeviceInfo>, AudioSettingsError> {
     let _guard = ASIO_LOCK
-        .lock()
-        .map_err(|_| AudioSettingsError::QueryFailed("ASIO lock poisoned".into()))?;
+        .try_lock()
+        .map_err(|_| AudioSettingsError::QueryFailed("ASIO driver is currently busy".into()))?;
 
     let drivers = match Metadata::enumerate() {
         Ok(list) => list,
         Err(_) => return Ok(Vec::new()),
     };
 
+    let host = Host::new();
     let mut out = Vec::new();
     for (idx, meta) in drivers.into_iter().enumerate() {
         let name = meta.description.to_string_lossy();
@@ -66,7 +87,7 @@ pub fn list_devices() -> Result<Vec<DeviceInfo>, AudioSettingsError> {
         let mut rates = BTreeSet::new();
         let mut buf_range = BufferSizeRange::Unknown;
 
-        if let Ok(handle) = SafeHandle::new(&meta.clsid) {
+        if let Ok(handle) = host.create_driver(&meta.clsid) {
             if handle.init(None) {
                 if let Ok(counts) = handle.channel_counts() {
                     max_in = counts.in_.max(0) as u16;
@@ -207,29 +228,52 @@ pub fn play_test_tone(
     frequency_hz: f32,
     duration_ms: u64,
 ) -> Result<(), AudioSettingsError> {
+    stop_test_tone();
+
     let config = config.clone();
+    let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+    let cancel_worker = Arc::clone(&cancel);
     let (tx, rx) = mpsc::sync_channel::<Result<(), AudioSettingsError>>(1);
 
-    thread::spawn(move || {
-        let res = run_asio_test_tone(&config, frequency_hz, duration_ms, &tx);
+    let worker = thread::spawn(move || {
+        let res = run_asio_test_tone(&config, frequency_hz, duration_ms, &cancel_worker, &tx);
         if let Err(err) = res {
             let _ = tx.send(Err(err));
         }
     });
 
-    rx.recv()
-        .map_err(|_| AudioSettingsError::QueryFailed("ASIO test tone thread exited".into()))?
+    match rx.recv() {
+        Ok(Ok(())) => {
+            if let Ok(mut guard) = ACTIVE_TONE_WORKER.lock() {
+                *guard = Some(ActiveToneWorker { cancel, worker });
+            } else {
+                let _ = worker.join();
+            }
+            Ok(())
+        }
+        Ok(Err(err)) => {
+            let _ = worker.join();
+            Err(err)
+        }
+        Err(_) => {
+            let _ = worker.join();
+            Err(AudioSettingsError::QueryFailed(
+                "ASIO test tone thread exited".into(),
+            ))
+        }
+    }
 }
 
 fn run_asio_test_tone(
     config: &AudioConfig,
     frequency_hz: f32,
     duration_ms: u64,
+    cancel: &(Mutex<bool>, Condvar),
     ready_tx: &mpsc::SyncSender<Result<(), AudioSettingsError>>,
 ) -> Result<(), AudioSettingsError> {
     let _guard = ASIO_LOCK
-        .lock()
-        .map_err(|_| AudioSettingsError::QueryFailed("ASIO lock poisoned".into()))?;
+        .try_lock()
+        .map_err(|_| AudioSettingsError::QueryFailed("ASIO driver is busy".into()))?;
 
     let drivers = Metadata::enumerate()
         .map_err(|e| AudioSettingsError::QueryFailed(format!("ASIO registry query failed: {}", e)))?;
@@ -245,7 +289,9 @@ fn run_asio_test_tone(
             .ok_or_else(|| AudioSettingsError::QueryFailed("No ASIO drivers installed".into()))?,
     };
 
-    let handle = SafeHandle::new(&meta.clsid)
+    let host = Host::new();
+    let handle = host
+        .create_driver(&meta.clsid)
         .map_err(|e| AudioSettingsError::QueryFailed(format!("Failed to load ASIO driver: {}", e)))?;
 
     if !handle.init(None) {
@@ -363,7 +409,12 @@ fn run_asio_test_tone(
     }
 
     let _ = ready_tx.send(Ok(()));
-    thread::sleep(Duration::from_millis(duration_ms + 80));
+    let (lock, cvar) = cancel;
+    if let Ok(guard) = lock.lock() {
+        if !*guard {
+            let _ = cvar.wait_timeout(guard, Duration::from_millis(duration_ms + 80));
+        }
+    }
 
     let _ = handle.stop();
     if let Ok(mut slot) = ACTIVE_TONE.lock() {
@@ -408,8 +459,8 @@ fn run_asio_input_monitor(
     ready_tx: &mpsc::SyncSender<Result<Arc<InputMeterLevels>, AudioSettingsError>>,
 ) -> Result<(), AudioSettingsError> {
     let _guard = ASIO_LOCK
-        .lock()
-        .map_err(|_| AudioSettingsError::QueryFailed("ASIO lock poisoned".into()))?;
+        .try_lock()
+        .map_err(|_| AudioSettingsError::QueryFailed("ASIO driver is busy".into()))?;
 
     let drivers = Metadata::enumerate()
         .map_err(|e| AudioSettingsError::QueryFailed(format!("ASIO registry query failed: {}", e)))?;
@@ -431,7 +482,9 @@ fn run_asio_input_monitor(
         }
     };
 
-    let handle = SafeHandle::new(&meta.clsid)
+    let host = Host::new();
+    let handle = host
+        .create_driver(&meta.clsid)
         .map_err(|e| AudioSettingsError::QueryFailed(format!("Failed to load ASIO driver: {}", e)))?;
 
     if !handle.init(None) {

@@ -1,11 +1,12 @@
 mod settings;
+mod settings_store;
 
 use iced::widget::{
     button, center, center_x, column, container, mouse_area, opaque, row, rule, stack, text,
 };
 use iced::{window, Color, Element, Length, Padding, Subscription, Task, Theme};
 
-use settings::{SettingsMessage, SettingsState};
+use settings::{SettingsMessage, SettingsState, SettingsTab};
 
 fn main() -> iced::Result {
     iced::application(App::default, App::update, App::view)
@@ -16,51 +17,69 @@ fn main() -> iced::Result {
         .run()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    File,
+    Settings,
+}
+
 #[derive(Default)]
 struct App {
-    file_menu_open: bool,
-    settings_open: bool,
+    open_menu: Option<MenuKind>,
+    active_settings: Option<SettingsTab>,
     settings_state: SettingsState,
 }
 
 #[derive(Debug, Clone)]
 enum Message {
-    ToggleFileMenu,
-    DismissFileMenu,
+    ToggleMenu(MenuKind),
+    DismissMenu,
     OpenProject,
     SaveProject,
-    OpenSettings,
+    OpenSettings(SettingsTab),
     Settings(SettingsMessage),
 }
 
 impl App {
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::ToggleFileMenu => {
-                self.file_menu_open = !self.file_menu_open;
+            Message::ToggleMenu(menu) => {
+                self.open_menu = if self.open_menu == Some(menu) {
+                    None
+                } else {
+                    Some(menu)
+                };
                 Task::none()
             }
-            Message::DismissFileMenu => {
-                self.file_menu_open = false;
+            Message::DismissMenu => {
+                self.open_menu = None;
                 Task::none()
             }
             Message::OpenProject => {
-                self.file_menu_open = false;
+                self.open_menu = None;
                 Task::none()
             }
             Message::SaveProject => {
-                self.file_menu_open = false;
+                self.open_menu = None;
                 Task::none()
             }
-            Message::OpenSettings => {
-                self.file_menu_open = false;
-                self.settings_open = true;
-                self.settings_state.on_open();
+            Message::OpenSettings(tab) => {
+                self.open_menu = None;
+                self.active_settings = Some(tab);
+                self.settings_state.on_open(tab);
                 Task::none()
             }
             Message::Settings(msg) => match msg {
-                SettingsMessage::Close => {
-                    self.settings_open = false;
+                SettingsMessage::Save => {
+                    let task = self
+                        .settings_state
+                        .update(SettingsMessage::Save)
+                        .map(Message::Settings);
+                    self.active_settings = None;
+                    task
+                }
+                SettingsMessage::Cancel | SettingsMessage::Close => {
+                    self.active_settings = None;
                     self.settings_state.on_close();
                     Task::none()
                 }
@@ -70,7 +89,7 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        if self.settings_open {
+        if self.active_settings.is_some() {
             window::frames().map(|_| Message::Settings(SettingsMessage::MeterTick))
         } else {
             Subscription::none()
@@ -80,22 +99,22 @@ impl App {
     fn view(&self) -> Element<'_, Message> {
         let file_btn = button(center_x(text("File").size(14)))
             .width(Length::Fixed(52.0))
-            .style(if self.file_menu_open {
+            .style(if self.open_menu == Some(MenuKind::File) {
                 button::primary
             } else {
                 button::subtle
             })
             .padding([4, 8])
-            .on_press(Message::ToggleFileMenu);
+            .on_press(Message::ToggleMenu(MenuKind::File));
 
         let settings_btn = button(text("Settings").size(14))
-            .style(if self.settings_open {
+            .style(if self.open_menu == Some(MenuKind::Settings) {
                 button::primary
             } else {
                 button::subtle
             })
             .padding([4, 12])
-            .on_press(Message::OpenSettings);
+            .on_press(Message::ToggleMenu(MenuKind::Settings));
 
         let menu_bar = container(row![file_btn, settings_btn].spacing(4))
             .width(Length::Fill)
@@ -110,10 +129,10 @@ impl App {
 
         let mut layers = stack![base];
 
-        if self.settings_open {
+        if let Some(tab) = self.active_settings {
             let backdrop = mouse_area(
                 container(center(opaque(
-                    self.settings_state.view().map(Message::Settings),
+                    self.settings_state.view(tab).map(Message::Settings),
                 )))
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -127,17 +146,31 @@ impl App {
             layers = layers.push(backdrop);
         }
 
-        if self.file_menu_open {
-            let dropdown = container(
-                column![
-                    menu_item("Open Project", Message::OpenProject),
-                    menu_item("Save Project", Message::SaveProject),
-                ]
-                .spacing(2)
-                .padding(4),
-            )
-            .width(Length::Fixed(160.0))
-            .style(container::bordered_box);
+        if let Some(menu) = self.open_menu {
+            let (left_offset, items) = match menu {
+                MenuKind::File => (
+                    8.0,
+                    column![
+                        menu_item("Open Project", Message::OpenProject),
+                        menu_item("Save Project", Message::SaveProject),
+                    ]
+                    .spacing(2)
+                    .padding(4),
+                ),
+                MenuKind::Settings => (
+                    64.0,
+                    column![
+                        menu_item("Audio", Message::OpenSettings(SettingsTab::Audio)),
+                        menu_item("MIDI", Message::OpenSettings(SettingsTab::Midi)),
+                    ]
+                    .spacing(2)
+                    .padding(4),
+                ),
+            };
+
+            let dropdown = container(items)
+                .width(Length::Fixed(160.0))
+                .style(container::bordered_box);
 
             let dropdown_overlay = mouse_area(
                 container(opaque(dropdown))
@@ -145,12 +178,12 @@ impl App {
                     .height(Length::Fill)
                     .padding(Padding {
                         top: 38.0,
-                        left: 8.0,
+                        left: left_offset,
                         right: 0.0,
                         bottom: 0.0,
                     }),
             )
-            .on_press(Message::DismissFileMenu);
+            .on_press(Message::DismissMenu);
 
             layers = layers.push(dropdown_overlay);
         }
