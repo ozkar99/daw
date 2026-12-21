@@ -1,8 +1,8 @@
 use std::collections::{BTreeSet, HashMap};
 use std::f32::consts::TAU;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
-use std::thread;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -14,6 +14,25 @@ use crate::types::{
     default_channel_labels, AudioBackendKind, AudioConfig, AudioSettingsError, BufferSize,
     BufferSizeRange, DeviceDirection, DeviceId, DeviceInfo, SampleRate, STANDARD_SAMPLE_RATES,
 };
+
+struct ActiveCpalTone {
+    cancel: Arc<(Mutex<bool>, Condvar)>,
+    worker: JoinHandle<()>,
+}
+
+static ACTIVE_CPAL_TONE: Mutex<Option<ActiveCpalTone>> = Mutex::new(None);
+
+fn stop_cpal_test_tone() {
+    let prev = ACTIVE_CPAL_TONE.lock().ok().and_then(|mut g| g.take());
+    if let Some(active) = prev {
+        let (lock, cvar) = &*active.cancel;
+        if let Ok(mut cancelled) = lock.lock() {
+            *cancelled = true;
+            cvar.notify_all();
+        }
+        let _ = active.worker.join();
+    }
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CpalAudioProvider;
@@ -198,37 +217,7 @@ impl AudioDeviceProvider for CpalAudioProvider {
 
     fn validate_config(&self, config: &AudioConfig) -> Result<(), AudioSettingsError> {
         let devices = self.list_devices(config.backend)?;
-
-        if let Some(ref out_id) = config.output_device {
-            let dev = devices
-                .iter()
-                .find(|d| &d.id == out_id && d.supports_output())
-                .ok_or_else(|| AudioSettingsError::DeviceNotFound(out_id.clone()))?;
-
-            if !dev.supported_sample_rates.is_empty()
-                && !dev.supported_sample_rates.contains(&config.sample_rate)
-            {
-                return Err(AudioSettingsError::UnsupportedSampleRate(
-                    config.sample_rate,
-                ));
-            }
-            if !dev.buffer_size_range.contains(config.buffer_size) {
-                return Err(AudioSettingsError::UnsupportedBufferSize(
-                    config.buffer_size,
-                ));
-            }
-        }
-
-        if let Some(ref in_id) = config.input_device {
-            let exists = devices
-                .iter()
-                .any(|d| &d.id == in_id && d.supports_input());
-            if !exists {
-                return Err(AudioSettingsError::DeviceNotFound(in_id.clone()));
-            }
-        }
-
-        Ok(())
+        crate::types::validate_config_against_devices(config, &devices)
     }
 
     fn play_test_tone(
@@ -239,21 +228,50 @@ impl AudioDeviceProvider for CpalAudioProvider {
     ) -> Result<(), AudioSettingsError> {
         #[cfg(target_os = "windows")]
         if config.backend == AudioBackendKind::Asio {
+            stop_cpal_test_tone();
             return crate::asio_provider::play_test_tone(config, frequency_hz, duration_ms);
         }
 
+        self.stop_test_tone();
+
         let config = config.clone();
+        let cancel = Arc::new((Mutex::new(false), Condvar::new()));
+        let cancel_worker = Arc::clone(&cancel);
         let (tx, rx) = mpsc::sync_channel::<Result<(), AudioSettingsError>>(1);
 
-        thread::spawn(move || {
-            let res = run_test_tone_stream(&config, frequency_hz, duration_ms, &tx);
+        let worker = thread::spawn(move || {
+            let res = run_test_tone_stream(&config, frequency_hz, duration_ms, &cancel_worker, &tx);
             if let Err(err) = res {
                 let _ = tx.send(Err(err));
             }
         });
 
-        rx.recv()
-            .map_err(|_| AudioSettingsError::QueryFailed("test tone thread exited unexpectedly".into()))?
+        match rx.recv() {
+            Ok(Ok(())) => {
+                if let Ok(mut guard) = ACTIVE_CPAL_TONE.lock() {
+                    *guard = Some(ActiveCpalTone { cancel, worker });
+                } else {
+                    let _ = worker.join();
+                }
+                Ok(())
+            }
+            Ok(Err(err)) => {
+                let _ = worker.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = worker.join();
+                Err(AudioSettingsError::QueryFailed(
+                    "test tone thread exited unexpectedly".into(),
+                ))
+            }
+        }
+    }
+
+    fn stop_test_tone(&self) {
+        stop_cpal_test_tone();
+        #[cfg(target_os = "windows")]
+        crate::asio_provider::stop_test_tone();
     }
 
     fn start_input_monitor(
@@ -394,6 +412,7 @@ fn run_test_tone_stream(
     config: &AudioConfig,
     frequency_hz: f32,
     duration_ms: u64,
+    cancel: &(Mutex<bool>, Condvar),
     ready_tx: &mpsc::SyncSender<Result<(), AudioSettingsError>>,
 ) -> Result<(), AudioSettingsError> {
     let host_id = backend_to_host_id(config.backend)
@@ -503,7 +522,12 @@ fn run_test_tone_stream(
         .map_err(|e| AudioSettingsError::QueryFailed(e.to_string()))?;
 
     let _ = ready_tx.send(Ok(()));
-    thread::sleep(Duration::from_millis(duration_ms + 80));
+    let (lock, cvar) = cancel;
+    if let Ok(guard) = lock.lock() {
+        if !*guard {
+            let _ = cvar.wait_timeout(guard, Duration::from_millis(duration_ms + 80));
+        }
+    }
     drop(stream);
     Ok(())
 }

@@ -7,14 +7,27 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use audio_settings::{
-    AudioBackendKind, AudioConfig, AudioDeviceProvider, BufferSize, CpalAudioProvider, DeviceId,
-    DeviceInfo, InputMonitorHandle, SampleRate, STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES,
+    validate_config_against_devices, AudioBackendKind, AudioConfig, AudioDeviceProvider,
+    BufferSize, CpalAudioProvider, DeviceId, DeviceInfo, InputMonitorHandle, SampleRate,
+    STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES,
 };
 use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable, space,
     text,
 };
 use iced::{Alignment, Border, Color, Element, Length, Padding, Task};
+use midi_settings::{
+    MidiConfig, MidiDeviceProvider, MidiEventRecord, MidiMonitorHandle, MidiPortId, MidiPortInfo,
+    MidirDeviceProvider,
+};
+
+use crate::settings_store::{AppSettings, JsonFileStore, SettingsStore};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Audio,
+    Midi,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeviceChoice {
@@ -31,8 +44,24 @@ impl fmt::Display for DeviceChoice {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MidiPortChoice {
+    None,
+    Port { id: MidiPortId, label: String },
+}
+
+impl fmt::Display for MidiPortChoice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MidiPortChoice::None => write!(f, "None"),
+            MidiPortChoice::Port { label, .. } => write!(f, "{}", label),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum SettingsMessage {
+    // Audio
     SelectBackend(AudioBackendKind),
     SelectAsioDriver(DeviceChoice),
     SelectOutputDevice(DeviceChoice),
@@ -45,70 +74,170 @@ pub enum SettingsMessage {
     TestToneFinished(u64),
     RefreshAudio,
     MeterTick,
+    // MIDI
+    SelectMidiInput(MidiPortChoice),
+    SelectMidiOutput(MidiPortChoice),
+    TestMidi,
+    ClearMidiMonitor,
+    RefreshMidi,
+    Save,
+    Cancel,
     Close,
 }
 
 pub struct SettingsState {
+    pub active_tab: SettingsTab,
+    store: Box<dyn SettingsStore>,
+
     audio_provider: Box<dyn AudioDeviceProvider>,
     pub backends: Vec<AudioBackendKind>,
     pub audio_devices: Vec<DeviceInfo>,
     pub audio_config: AudioConfig,
+    saved_audio_config: AudioConfig,
     pub audio_status: Option<String>,
     test_tone_gen: u64,
     monitor: Option<InputMonitorHandle>,
     input_peaks: Vec<f32>,
     modal_open: bool,
+
+    midi_provider: Box<dyn MidiDeviceProvider>,
+    pub midi_inputs: Vec<MidiPortInfo>,
+    pub midi_outputs: Vec<MidiPortInfo>,
+    pub midi_config: MidiConfig,
+    saved_midi_config: MidiConfig,
+    pub midi_status: Option<String>,
+    midi_monitor: Option<MidiMonitorHandle>,
+    midi_in_events: Vec<MidiEventRecord>,
+    midi_out_events: Vec<MidiEventRecord>,
 }
 
 impl Default for SettingsState {
     fn default() -> Self {
-        Self::new(Box::new(CpalAudioProvider::new()))
+        Self::new(
+            Box::new(CpalAudioProvider::new()),
+            Box::new(MidirDeviceProvider::new()),
+            Box::new(JsonFileStore::default_location()),
+        )
     }
 }
 
 impl SettingsState {
-    pub fn new(audio_provider: Box<dyn AudioDeviceProvider>) -> Self {
+    pub fn new(
+        audio_provider: Box<dyn AudioDeviceProvider>,
+        midi_provider: Box<dyn MidiDeviceProvider>,
+        store: Box<dyn SettingsStore>,
+    ) -> Self {
         let backends = audio_provider.available_backends();
         let initial_backend = backends
             .first()
             .copied()
             .unwrap_or(AudioBackendKind::Wasapi);
 
-        let audio_config = audio_provider
-            .default_config(initial_backend)
-            .unwrap_or(AudioConfig {
-                backend: initial_backend,
-                output_device: None,
-                input_device: None,
-                enabled_input_channels: vec![0, 1],
-                enabled_output_channels: vec![0, 1],
-                sample_rate: SampleRate(48_000),
-                buffer_size: BufferSize(256),
-            });
+        let loaded = store.load().ok().flatten();
+        let had_saved_settings = loaded.is_some();
+
+        let (audio_config, midi_config) = match loaded {
+            Some(saved) => (saved.audio, saved.midi),
+            None => {
+                let audio = audio_provider
+                    .default_config(initial_backend)
+                    .unwrap_or(AudioConfig {
+                        backend: initial_backend,
+                        output_device: None,
+                        input_device: None,
+                        enabled_input_channels: vec![0, 1],
+                        enabled_output_channels: vec![0, 1],
+                        sample_rate: SampleRate(48_000),
+                        buffer_size: BufferSize(256),
+                    });
+                (audio, MidiConfig::default())
+            }
+        };
 
         let mut state = Self {
+            active_tab: SettingsTab::Audio,
+            store,
             audio_provider,
             backends,
             audio_devices: Vec::new(),
+            saved_audio_config: audio_config.clone(),
             audio_config,
             audio_status: None,
             test_tone_gen: 0,
             monitor: None,
             input_peaks: Vec::new(),
             modal_open: false,
+            midi_provider,
+            midi_inputs: Vec::new(),
+            midi_outputs: Vec::new(),
+            saved_midi_config: midi_config.clone(),
+            midi_config,
+            midi_status: None,
+            midi_monitor: None,
+            midi_in_events: Vec::new(),
+            midi_out_events: Vec::new(),
         };
         state.refresh_audio();
+        state.refresh_midi_inner(!had_saved_settings);
+        state.saved_audio_config = state.audio_config.clone();
+        state.saved_midi_config = state.midi_config.clone();
+        state.persist();
         state
     }
 
-    pub fn on_open(&mut self) {
+    pub fn has_unsaved_changes(&self, tab: SettingsTab) -> bool {
+        match tab {
+            SettingsTab::Audio => self.audio_config != self.saved_audio_config,
+            SettingsTab::Midi => self.midi_config != self.saved_midi_config,
+        }
+    }
+
+    pub fn save_current(&mut self) {
+        self.saved_audio_config = self.audio_config.clone();
+        self.saved_midi_config = self.midi_config.clone();
+        self.persist();
+    }
+
+    pub fn discard_unsaved(&mut self) {
+        self.audio_config = self.saved_audio_config.clone();
+        self.midi_config = self.saved_midi_config.clone();
+    }
+
+    fn persist(&mut self) {
+        let snapshot = AppSettings {
+            audio: self.audio_config.clone(),
+            midi: self.midi_config.clone(),
+        };
+        if let Err(err) = self.store.save(&snapshot) {
+            eprintln!("settings save error: {}", err);
+        }
+    }
+
+    pub fn on_open(&mut self, tab: SettingsTab) {
         self.modal_open = true;
-        self.refresh_audio();
+        self.active_tab = tab;
+        self.audio_provider.stop_test_tone();
+        self.discard_unsaved();
+        match tab {
+            SettingsTab::Audio => {
+                self.stop_midi_monitoring();
+                self.refresh_audio();
+                self.saved_audio_config = self.audio_config.clone();
+            }
+            SettingsTab::Midi => {
+                self.stop_monitoring();
+                self.refresh_midi();
+                self.saved_midi_config = self.midi_config.clone();
+            }
+        }
     }
 
     pub fn on_close(&mut self) {
         self.modal_open = false;
+        self.audio_provider.stop_test_tone();
         self.stop_monitoring();
+        self.stop_midi_monitoring();
+        self.discard_unsaved();
     }
 
     fn stop_monitoring(&mut self) {
@@ -116,9 +245,13 @@ impl SettingsState {
         self.input_peaks.clear();
     }
 
+    fn stop_midi_monitoring(&mut self) {
+        self.midi_monitor = None;
+    }
+
     fn restart_monitoring(&mut self) {
         self.stop_monitoring();
-        if !self.modal_open {
+        if !self.modal_open || self.active_tab != SettingsTab::Audio {
             return;
         }
         let has_input = if self.audio_config.backend == AudioBackendKind::Asio {
@@ -135,8 +268,27 @@ impl SettingsState {
         }
     }
 
+    fn restart_midi_monitoring(&mut self) {
+        self.stop_midi_monitoring();
+        if !self.modal_open || self.active_tab != SettingsTab::Midi {
+            return;
+        }
+        let Some(port_id) = self.midi_config.enabled_inputs.first().cloned() else {
+            return;
+        };
+        match self.midi_provider.start_input_monitor(&port_id) {
+            Ok(handle) => {
+                self.midi_monitor = Some(handle);
+            }
+            Err(err) => {
+                self.midi_status = Some(format!("MIDI monitor error: {}", err));
+            }
+        }
+    }
+
     pub fn refresh_audio(&mut self) {
-        // Release active ASIO/WASAPI monitor before enumerating devices.
+        // Release active test tone & ASIO/WASAPI monitor before enumerating devices.
+        self.audio_provider.stop_test_tone();
         self.stop_monitoring();
         self.backends = self.audio_provider.available_backends();
         match self.audio_provider.list_devices(self.audio_config.backend) {
@@ -151,6 +303,57 @@ impl SettingsState {
             }
         }
         self.restart_monitoring();
+    }
+
+    pub fn refresh_midi(&mut self) {
+        self.refresh_midi_inner(false);
+    }
+
+    fn refresh_midi_inner(&mut self, auto_select_defaults: bool) {
+        self.stop_midi_monitoring();
+        let mut errors = Vec::new();
+        match self.midi_provider.list_inputs() {
+            Ok(inputs) => {
+                self.midi_inputs = inputs;
+                self.midi_config
+                    .enabled_inputs
+                    .retain(|id| self.midi_inputs.iter().any(|p| &p.id == id));
+                if auto_select_defaults && self.midi_config.enabled_inputs.is_empty() {
+                    if let Some(first) = self.midi_inputs.first() {
+                        self.midi_config.enabled_inputs = vec![first.id.clone()];
+                    }
+                }
+            }
+            Err(err) => {
+                self.midi_inputs.clear();
+                errors.push(err.to_string());
+            }
+        }
+
+        match self.midi_provider.list_outputs() {
+            Ok(outputs) => {
+                self.midi_outputs = outputs;
+                self.midi_config
+                    .enabled_outputs
+                    .retain(|id| self.midi_outputs.iter().any(|p| &p.id == id));
+                if auto_select_defaults && self.midi_config.enabled_outputs.is_empty() {
+                    if let Some(first) = self.midi_outputs.first() {
+                        self.midi_config.enabled_outputs = vec![first.id.clone()];
+                    }
+                }
+            }
+            Err(err) => {
+                self.midi_outputs.clear();
+                errors.push(err.to_string());
+            }
+        }
+
+        self.midi_status = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        };
+        self.restart_midi_monitoring();
     }
 
     fn reconcile_audio_config(&mut self) {
@@ -233,7 +436,15 @@ impl SettingsState {
 
     pub fn update(&mut self, msg: SettingsMessage) -> Task<SettingsMessage> {
         match msg {
-            SettingsMessage::Close => {
+            SettingsMessage::Save => {
+                self.save_current();
+                self.modal_open = false;
+                self.audio_provider.stop_test_tone();
+                self.stop_monitoring();
+                self.stop_midi_monitoring();
+                Task::none()
+            }
+            SettingsMessage::Cancel | SettingsMessage::Close => {
                 self.on_close();
                 Task::none()
             }
@@ -241,9 +452,13 @@ impl SettingsState {
                 if let Some(ref mon) = self.monitor {
                     self.input_peaks = mon.levels().read_and_decay(0.84);
                 }
+                if let Some(ref midi_mon) = self.midi_monitor {
+                    self.midi_in_events = midi_mon.log().snapshot();
+                }
                 Task::none()
             }
             SettingsMessage::SelectBackend(backend) => {
+                self.audio_provider.stop_test_tone();
                 self.stop_monitoring();
                 self.audio_config.backend = backend;
                 if let Ok(def) = self.audio_provider.default_config(backend) {
@@ -253,6 +468,7 @@ impl SettingsState {
                 Task::none()
             }
             SettingsMessage::SelectAsioDriver(choice) => {
+                self.audio_provider.stop_test_tone();
                 self.stop_monitoring();
                 let id = match choice {
                     DeviceChoice::None => None,
@@ -319,7 +535,7 @@ impl SettingsState {
                         self.test_tone_gen = self.test_tone_gen.wrapping_add(1);
                         let gen = self.test_tone_gen;
                         self.audio_status = Some("Playing 440 Hz (A4) test tone...".to_string());
-                        Task::perform(sleep_ms(DURATION_MS + 120), move |_| {
+                        Task::perform(sleep_ms(DURATION_MS + 250), move |_| {
                             SettingsMessage::TestToneFinished(gen)
                         })
                     }
@@ -336,6 +552,7 @@ impl SettingsState {
                 if self.test_tone_gen == gen {
                     self.audio_status = None;
                     if self.audio_config.backend == AudioBackendKind::Asio {
+                        self.audio_provider.stop_test_tone();
                         self.restart_monitoring();
                     }
                 }
@@ -345,15 +562,64 @@ impl SettingsState {
                 self.refresh_audio();
                 Task::none()
             }
+            SettingsMessage::SelectMidiInput(choice) => {
+                self.midi_config.enabled_inputs = match choice {
+                    MidiPortChoice::None => Vec::new(),
+                    MidiPortChoice::Port { id, .. } => vec![id],
+                };
+                self.midi_in_events.clear();
+                self.midi_status = None;
+                self.restart_midi_monitoring();
+                Task::none()
+            }
+            SettingsMessage::SelectMidiOutput(choice) => {
+                self.midi_config.enabled_outputs = match choice {
+                    MidiPortChoice::None => Vec::new(),
+                    MidiPortChoice::Port { id, .. } => vec![id],
+                };
+                self.midi_status = None;
+                Task::none()
+            }
+            SettingsMessage::TestMidi => {
+                let Some(port_id) = self.midi_config.enabled_outputs.first().cloned() else {
+                    self.midi_status = Some("Select a MIDI output device first".to_string());
+                    return Task::none();
+                };
+                match self.midi_provider.send_test_note(&port_id) {
+                    Ok(records) => {
+                        self.midi_status = None;
+                        self.midi_out_events.extend(records);
+                        if self.midi_out_events.len() > 64 {
+                            let excess = self.midi_out_events.len() - 64;
+                            self.midi_out_events.drain(0..excess);
+                        }
+                    }
+                    Err(err) => {
+                        self.midi_status = Some(format!("MIDI test failed: {}", err));
+                    }
+                }
+                Task::none()
+            }
+            SettingsMessage::ClearMidiMonitor => {
+                if let Some(ref mon) = self.midi_monitor {
+                    mon.log().clear();
+                }
+                self.midi_in_events.clear();
+                self.midi_out_events.clear();
+                Task::none()
+            }
+            SettingsMessage::RefreshMidi => {
+                self.refresh_midi();
+                Task::none()
+            }
         }
     }
 
     fn validate_audio_status(&mut self) {
-        self.audio_status = self
-            .audio_provider
-            .validate_config(&self.audio_config)
-            .err()
-            .map(|e| e.to_string());
+        self.audio_status =
+            validate_config_against_devices(&self.audio_config, &self.audio_devices)
+                .err()
+                .map(|e| e.to_string());
     }
 
     fn selected_output_info(&self) -> Option<&DeviceInfo> {
@@ -377,26 +643,95 @@ impl SettingsState {
         STANDARD_BUFFER_SIZES.iter().copied().map(BufferSize).collect()
     }
 
-    pub fn view(&self) -> Element<'_, SettingsMessage> {
-        let header = row![
-            text("Audio Settings").size(18),
-            space::horizontal(),
-            button(text("Test").size(13))
-                .style(button::primary)
-                .padding([4, 10])
-                .on_press(SettingsMessage::TestAudio),
-            button(text("Refresh").size(13))
-                .style(button::subtle)
-                .padding([4, 10])
-                .on_press(SettingsMessage::RefreshAudio),
+    pub fn view(&self, tab: SettingsTab) -> Element<'_, SettingsMessage> {
+        let title = match tab {
+            SettingsTab::Audio => "Audio Settings",
+            SettingsTab::Midi => "MIDI Settings",
+        };
+
+        let mut header_row = row![text(title).size(18), space::horizontal()]
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        if tab == SettingsTab::Audio {
+            header_row = header_row.push(
+                button(text("Test").size(13))
+                    .style(button::primary)
+                    .padding([4, 10])
+                    .on_press(SettingsMessage::TestAudio),
+            );
+            header_row = header_row.push(
+                button(text("Refresh").size(13))
+                    .style(button::subtle)
+                    .padding([4, 10])
+                    .on_press(SettingsMessage::RefreshAudio),
+            );
+        } else {
+            header_row = header_row.push(
+                button(text("Test").size(13))
+                    .style(button::primary)
+                    .padding([4, 10])
+                    .on_press(SettingsMessage::TestMidi),
+            );
+            header_row = header_row.push(
+                button(text("Refresh").size(13))
+                    .style(button::subtle)
+                    .padding([4, 10])
+                    .on_press(SettingsMessage::RefreshMidi),
+            );
+        }
+
+        header_row = header_row.push(
             button(text("×").size(16))
                 .style(button::danger)
                 .padding([2, 9])
                 .on_press(SettingsMessage::Close),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        );
 
+        let body: Element<'_, SettingsMessage> = match tab {
+            SettingsTab::Audio => self.audio_settings_view(),
+            SettingsTab::Midi => self.midi_settings_view(),
+        };
+
+        let dirty = self.has_unsaved_changes(tab);
+
+        let save_btn = button(text("Save").size(14))
+            .style(button::primary)
+            .padding([6, 16])
+            .on_press_maybe(dirty.then_some(SettingsMessage::Save));
+
+        let cancel_btn = button(text("Cancel").size(14))
+            .style(button::subtle)
+            .padding([6, 14])
+            .on_press(SettingsMessage::Cancel);
+
+        let path_footer = text(format!("Config: {}", self.store.location().display()))
+            .size(11)
+            .color(Color::from_rgb(0.52, 0.54, 0.60));
+
+        let footer_row = row![save_btn, space::horizontal(), cancel_btn]
+            .width(Length::Fill)
+            .spacing(8)
+            .align_y(Alignment::Center);
+
+        container(
+            column![
+                header_row,
+                rule::horizontal(1),
+                body,
+                rule::horizontal(1),
+                footer_row,
+                path_footer,
+            ]
+            .spacing(12)
+            .padding(20),
+        )
+        .width(Length::Fixed(560.0))
+        .style(container::bordered_box)
+        .into()
+    }
+
+    fn audio_settings_view(&self) -> Element<'_, SettingsMessage> {
         let sample_rates = self.available_sample_rates();
         let buffer_sizes = self.available_buffer_sizes();
 
@@ -608,14 +943,151 @@ impl SettingsState {
             body = body.push(text(status).size(13));
         }
 
-        container(
-            column![header, rule::horizontal(1), body]
-                .spacing(14)
-                .padding(20),
+        body.into()
+    }
+
+    fn midi_settings_view(&self) -> Element<'_, SettingsMessage> {
+        let mut input_choices = vec![MidiPortChoice::None];
+        input_choices.extend(self.midi_inputs.iter().map(|p| MidiPortChoice::Port {
+            id: p.id.clone(),
+            label: p.name.clone(),
+        }));
+
+        let selected_input = self
+            .midi_config
+            .enabled_inputs
+            .first()
+            .and_then(|id| {
+                input_choices
+                    .iter()
+                    .find(|c| matches!(c, MidiPortChoice::Port { id: cid, .. } if cid == id))
+                    .cloned()
+            })
+            .unwrap_or(MidiPortChoice::None);
+
+        let mut output_choices = vec![MidiPortChoice::None];
+        output_choices.extend(self.midi_outputs.iter().map(|p| MidiPortChoice::Port {
+            id: p.id.clone(),
+            label: p.name.clone(),
+        }));
+
+        let selected_output = self
+            .midi_config
+            .enabled_outputs
+            .first()
+            .and_then(|id| {
+                output_choices
+                    .iter()
+                    .find(|c| matches!(c, MidiPortChoice::Port { id: cid, .. } if cid == id))
+                    .cloned()
+            })
+            .unwrap_or(MidiPortChoice::None);
+
+        let mut in_log = column![].spacing(4).padding(Padding {
+            top: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+        if self.midi_in_events.is_empty() {
+            let hint = if self.midi_config.enabled_inputs.is_empty() {
+                "No MIDI input selected"
+            } else {
+                "Waiting for MIDI input (press a key, pad, or knob)..."
+            };
+            in_log = in_log.push(text(hint).size(12).color(Color::from_rgb(0.6, 0.62, 0.68)));
+        } else {
+            for ev in self.midi_in_events.iter().rev() {
+                in_log = in_log.push(
+                    text(&ev.summary)
+                        .size(12)
+                        .color(Color::from_rgb(0.35, 0.88, 0.56)),
+                );
+            }
+        }
+
+        let mut out_log = column![].spacing(4).padding(Padding {
+            top: 0.0,
+            right: 16.0,
+            bottom: 0.0,
+            left: 0.0,
+        });
+        if self.midi_out_events.is_empty() {
+            let hint = if self.midi_config.enabled_outputs.is_empty() {
+                "No MIDI output selected"
+            } else {
+                "Click Test to send an A4 note to this MIDI output..."
+            };
+            out_log = out_log.push(text(hint).size(12).color(Color::from_rgb(0.6, 0.62, 0.68)));
+        } else {
+            for ev in self.midi_out_events.iter().rev() {
+                out_log = out_log.push(
+                    text(&ev.summary)
+                        .size(12)
+                        .color(Color::from_rgb(0.45, 0.76, 0.98)),
+                );
+            }
+        }
+
+        let in_box = container(
+            scrollable(in_log.width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fixed(96.0)),
         )
-        .width(Length::Fixed(560.0))
-        .style(container::bordered_box)
-        .into()
+        .width(Length::Fill)
+        .padding(8)
+        .clip(true)
+        .style(container::bordered_box);
+
+        let out_box = container(
+            scrollable(out_log.width(Length::Fill))
+                .width(Length::Fill)
+                .height(Length::Fixed(96.0)),
+        )
+        .width(Length::Fill)
+        .padding(8)
+        .clip(true)
+        .style(container::bordered_box);
+
+        let clear_row = row![
+            space::horizontal(),
+            button(text("Clear Monitor").size(12))
+                .style(button::subtle)
+                .padding([3, 8])
+                .on_press(SettingsMessage::ClearMidiMonitor),
+        ]
+        .width(Length::Fill);
+
+        let mut body = column![
+            setting_row(
+                "MIDI Input",
+                pick_list(
+                    input_choices,
+                    Some(selected_input),
+                    SettingsMessage::SelectMidiInput,
+                )
+                .width(Length::Fill),
+            ),
+            setting_row(
+                "MIDI Output",
+                pick_list(
+                    output_choices,
+                    Some(selected_output),
+                    SettingsMessage::SelectMidiOutput,
+                )
+                .width(Length::Fill),
+            ),
+            setting_row_top("Input Monitor", in_box),
+            setting_row_top("Output Monitor", out_box),
+            clear_row,
+        ]
+        .spacing(10);
+
+        if let Some(status) = &self.midi_status {
+            body = body.push(text(status).size(13));
+        }
+
+        body.into()
     }
 }
 

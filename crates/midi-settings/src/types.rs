@@ -1,6 +1,9 @@
 use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct MidiPortId(pub String);
 
 impl fmt::Display for MidiPortId {
@@ -29,7 +32,7 @@ impl fmt::Display for MidiPortInfo {
 }
 
 /// Active MIDI port selection supporting multiple simultaneous inputs and outputs.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MidiConfig {
     pub enabled_inputs: Vec<MidiPortId>,
     pub enabled_outputs: Vec<MidiPortId>,

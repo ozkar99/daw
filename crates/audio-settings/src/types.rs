@@ -1,9 +1,12 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
+
 pub const STANDARD_SAMPLE_RATES: &[u32] = &[44_100, 48_000, 88_200, 96_000, 176_400, 192_000];
 pub const STANDARD_BUFFER_SIZES: &[u32] = &[32, 64, 128, 256, 512, 1024, 2048];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AudioBackendKind {
     Wasapi,
     Asio,
@@ -24,7 +27,8 @@ impl fmt::Display for AudioBackendKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct DeviceId(pub String);
 
 impl fmt::Display for DeviceId {
@@ -40,7 +44,8 @@ pub enum DeviceDirection {
     Duplex,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct SampleRate(pub u32);
 
 impl fmt::Display for SampleRate {
@@ -49,7 +54,8 @@ impl fmt::Display for SampleRate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
 pub struct BufferSize(pub u32);
 
 impl fmt::Display for BufferSize {
@@ -148,7 +154,7 @@ impl fmt::Display for DeviceInfo {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioConfig {
     pub backend: AudioBackendKind,
     pub output_device: Option<DeviceId>,
@@ -232,3 +238,43 @@ impl fmt::Display for AudioSettingsError {
 }
 
 impl std::error::Error for AudioSettingsError {}
+
+/// Pure, non-blocking config validation against an already-enumerated list of devices.
+/// Safe to call from UI threads while live audio streams or input monitors are running.
+pub fn validate_config_against_devices(
+    config: &AudioConfig,
+    devices: &[DeviceInfo],
+) -> Result<(), AudioSettingsError> {
+    let is_asio = config.backend == AudioBackendKind::Asio;
+
+    if let Some(ref out_id) = config.output_device {
+        let dev = devices
+            .iter()
+            .find(|d| &d.id == out_id && (is_asio || d.supports_output()))
+            .ok_or_else(|| AudioSettingsError::DeviceNotFound(out_id.clone()))?;
+
+        if !dev.supported_sample_rates.is_empty()
+            && !dev.supported_sample_rates.contains(&config.sample_rate)
+        {
+            return Err(AudioSettingsError::UnsupportedSampleRate(
+                config.sample_rate,
+            ));
+        }
+        if !dev.buffer_size_range.contains(config.buffer_size) {
+            return Err(AudioSettingsError::UnsupportedBufferSize(
+                config.buffer_size,
+            ));
+        }
+    }
+
+    if !is_asio {
+        if let Some(ref in_id) = config.input_device {
+            let exists = devices.iter().any(|d| &d.id == in_id && d.supports_input());
+            if !exists {
+                return Err(AudioSettingsError::DeviceNotFound(in_id.clone()));
+            }
+        }
+    }
+
+    Ok(())
+}

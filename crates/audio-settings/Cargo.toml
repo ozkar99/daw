@@ -9,6 +9,7 @@ jack = ["cpal/jack"]
 
 [dependencies]
 cpal = "0.15"
+serde = { version = "1.0", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 azo = "0.6"

@@ -17,6 +17,9 @@ pub trait AudioDeviceProvider: Send + Sync {
         duration_ms: u64,
     ) -> Result<(), AudioSettingsError>;
 
+    /// Cancels any currently playing diagnostic test tone and releases its audio device.
+    fn stop_test_tone(&self) {}
+
     /// Starts monitoring live per-channel input peak levels for the configured input device.
     /// Dropping the returned [`InputMonitorHandle`] stops monitoring and releases the device.
     fn start_input_monitor(
