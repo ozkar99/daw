@@ -1,6 +1,16 @@
+[workspace]
+resolver = "2"
+members = [
+    ".",
+    "crates/audio-settings",
+    "crates/midi-settings",
+]
+
 [package]
 name = "daw"
 version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+audio-settings = { path = "crates/audio-settings" }
+iced = "0.14"
