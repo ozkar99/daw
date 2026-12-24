@@ -1,10 +1,14 @@
 mod settings;
 mod settings_store;
 
+use daw_control::{
+    Action, ActionSpec, ComponentDescription, ControlError, ControlGraph, Controllable,
+};
 use iced::widget::{
     button, center, center_x, column, container, mouse_area, opaque, row, rule, stack, text,
 };
 use iced::{window, Color, Element, Length, Padding, Subscription, Task, Theme};
+use serde_json::{json, Value};
 
 use settings::{SettingsMessage, SettingsState, SettingsTab};
 
@@ -199,4 +203,97 @@ fn menu_item<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
         .padding([6, 14])
         .on_press(msg)
         .into()
+}
+
+impl Controllable for App {
+    type Event = Message;
+
+    fn describe(&self) -> ComponentDescription {
+        ComponentDescription::new(
+            "Top-level DAW application window and menu actions",
+            vec![
+                ActionSpec::new("app.settings.open_audio", "Open the Audio Settings modal"),
+                ActionSpec::new("app.settings.open_midi", "Open the MIDI Settings modal"),
+                ActionSpec::new(
+                    "app.settings.close",
+                    "Close the active Settings modal (discards unsaved changes)",
+                ),
+            ],
+        )
+    }
+
+    fn state(&self) -> Value {
+        json!({
+            "file_menu_open": self.open_menu == Some(MenuKind::File),
+            "settings_menu_open": self.open_menu == Some(MenuKind::Settings),
+            "active_settings": match self.active_settings {
+                Some(SettingsTab::Audio) => json!("audio"),
+                Some(SettingsTab::Midi) => json!("midi"),
+                None => Value::Null,
+            },
+        })
+    }
+
+    fn parse_action(&self, action: Action) -> Result<Self::Event, ControlError> {
+        match action.id.0.as_str() {
+            "app.settings.open_audio" => Ok(Message::OpenSettings(SettingsTab::Audio)),
+            "app.settings.open_midi" => Ok(Message::OpenSettings(SettingsTab::Midi)),
+            "app.settings.close" => Ok(Message::Settings(SettingsMessage::Close)),
+            _ => Err(ControlError::UnknownAction(action.id)),
+        }
+    }
+}
+
+impl App {
+    #[allow(dead_code)]
+    fn build_control_graph(&self) -> Result<ControlGraph<App, Message>, ControlError> {
+        let mut graph = ControlGraph::new();
+        graph.add_node("app", self, |app| Some(app), |msg| msg)?;
+        graph.add_node(
+            "settings",
+            &self.settings_state,
+            |app| Some(&app.settings_state),
+            Message::Settings,
+        )?;
+        graph.connect("app", "settings")?;
+        Ok(graph)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use daw_control::NodeId;
+
+    #[test]
+    fn control_graph_discovers_and_drives_settings_state() {
+        let mut app = App::default();
+        let graph = app.build_control_graph().expect("graph build failed");
+
+        let discovered = graph
+            .discover(&NodeId::from("app"), 1)
+            .expect("discover failed");
+        assert_eq!(discovered.len(), 2);
+        assert_eq!(discovered[0].id, NodeId::from("app"));
+        assert_eq!(discovered[0].links, vec![NodeId::from("settings")]);
+        assert_eq!(discovered[1].id, NodeId::from("settings"));
+
+        // Open Audio Settings through the control graph -> produces native iced Message
+        let open_msg = graph
+            .parse_action(&app, Action::empty("app.settings.open_audio"))
+            .expect("open_audio parse failed");
+        let _ = app.update(open_msg);
+
+        let app_state = graph.state(&app, &NodeId::from("app")).unwrap();
+        assert_eq!(app_state["active_settings"], "audio");
+
+        // Close Settings cleanly so live monitoring releases hardware before test exits
+        let close_msg = graph
+            .parse_action(&app, Action::empty("app.settings.close"))
+            .expect("close parse failed");
+        let _ = app.update(close_msg);
+
+        let app_state = graph.state(&app, &NodeId::from("app")).unwrap();
+        assert_eq!(app_state["active_settings"], Value::Null);
+    }
 }

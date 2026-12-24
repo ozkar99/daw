@@ -11,6 +11,7 @@ use audio_settings::{
     BufferSize, CpalAudioProvider, DeviceId, DeviceInfo, InputMonitorHandle, SampleRate,
     STANDARD_BUFFER_SIZES, STANDARD_SAMPLE_RATES,
 };
+use daw_control::{Action, ActionSpec, ComponentDescription, ControlError, Controllable};
 use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable, space,
     text,
@@ -20,6 +21,7 @@ use midi_settings::{
     MidiConfig, MidiDeviceProvider, MidiEventRecord, MidiMonitorHandle, MidiPortId, MidiPortInfo,
     MidirDeviceProvider,
 };
+use serde_json::{json, Value};
 
 use crate::settings_store::{AppSettings, JsonFileStore, SettingsStore};
 
@@ -1187,5 +1189,372 @@ fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
         waker: Arc::new(Mutex::new(None)),
         started: false,
         ms,
+    }
+}
+
+impl Controllable for SettingsState {
+    type Event = SettingsMessage;
+
+    fn describe(&self) -> ComponentDescription {
+        ComponentDescription::new(
+            "Audio and MIDI interface settings (WASAPI/ASIO drivers, channels, sample rate, buffer size, MIDI ports, test diagnostics, and persistence)",
+            vec![
+                ActionSpec::new(
+                    "settings.audio.select_backend",
+                    "Select audio backend. Args: { backend: 'wasapi' | 'asio' | 'core_audio' | 'alsa' | 'jack' }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.select_asio_driver",
+                    "Select ASIO driver by name. Args: { driver: string }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.select_output_device",
+                    "Select output device by name (or null). Args: { device: string | null }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.select_input_device",
+                    "Select input device by name (or null). Args: { device: string | null }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.toggle_input_channel",
+                    "Enable or disable an ASIO input channel. Args: { index: u16, enabled: bool }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.toggle_output_channel",
+                    "Enable or disable an ASIO output channel. Args: { index: u16, enabled: bool }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.set_sample_rate",
+                    "Set audio sample rate in Hz. Args: { rate: u32 }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.set_buffer_size",
+                    "Set audio buffer size in samples. Args: { size: u32 }",
+                ),
+                ActionSpec::new(
+                    "settings.audio.test",
+                    "Play a 440 Hz (A4) test tone on the active audio output",
+                ),
+                ActionSpec::new(
+                    "settings.audio.refresh",
+                    "Re-scan audio backends and devices",
+                ),
+                ActionSpec::new(
+                    "settings.midi.select_input",
+                    "Select MIDI input port by name (or null). Args: { port: string | null }",
+                ),
+                ActionSpec::new(
+                    "settings.midi.select_output",
+                    "Select MIDI output port by name (or null). Args: { port: string | null }",
+                ),
+                ActionSpec::new(
+                    "settings.midi.test",
+                    "Send an A4 MIDI test note to the selected MIDI output",
+                ),
+                ActionSpec::new(
+                    "settings.midi.clear_monitor",
+                    "Clear live MIDI input and output monitor logs",
+                ),
+                ActionSpec::new(
+                    "settings.midi.refresh",
+                    "Re-scan MIDI input and output ports",
+                ),
+                ActionSpec::new(
+                    "settings.save",
+                    "Save Audio and MIDI settings to settings.json",
+                ),
+                ActionSpec::new(
+                    "settings.cancel",
+                    "Discard unsaved Audio and MIDI settings changes",
+                ),
+            ],
+        )
+    }
+
+    fn state(&self) -> Value {
+        let devices: Vec<Value> = self
+            .audio_devices
+            .iter()
+            .map(|d| {
+                json!({
+                    "id": d.id,
+                    "name": d.name,
+                    "is_default": d.is_default,
+                    "supports_input": d.supports_input(),
+                    "supports_output": d.supports_output(),
+                    "input_channels": d.input_channels.iter().map(|c| json!({ "index": c.index, "name": c.name })).collect::<Vec<_>>(),
+                    "output_channels": d.output_channels.iter().map(|c| json!({ "index": c.index, "name": c.name })).collect::<Vec<_>>(),
+                    "supported_sample_rates": d.supported_sample_rates,
+                })
+            })
+            .collect();
+
+        json!({
+            "active_tab": match self.active_tab {
+                SettingsTab::Audio => "audio",
+                SettingsTab::Midi => "midi",
+            },
+            "can_save_audio": self.has_unsaved_changes(SettingsTab::Audio),
+            "can_save_midi": self.has_unsaved_changes(SettingsTab::Midi),
+            "config_path": self.store.location().display().to_string(),
+            "audio": {
+                "config": self.audio_config,
+                "backends": self.backends,
+                "devices": devices,
+                "available_sample_rates": self.available_sample_rates(),
+                "available_buffer_sizes": self.available_buffer_sizes(),
+                "status": self.audio_status,
+            },
+            "midi": {
+                "config": self.midi_config,
+                "inputs": self.midi_inputs.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                "outputs": self.midi_outputs.iter().map(|p| &p.name).collect::<Vec<_>>(),
+                "recent_in": self.midi_in_events.iter().rev().take(8).map(|e| &e.summary).collect::<Vec<_>>(),
+                "recent_out": self.midi_out_events.iter().rev().take(8).map(|e| &e.summary).collect::<Vec<_>>(),
+                "status": self.midi_status,
+            }
+        })
+    }
+
+    fn parse_action(&self, action: Action) -> Result<Self::Event, ControlError> {
+        match action.id.0.as_str() {
+            "settings.audio.select_backend" => {
+                let raw = action
+                    .args
+                    .get("backend")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected string field 'backend'".into())
+                    })?;
+                let backend = match raw.trim().to_ascii_lowercase().as_str() {
+                    "wasapi" => AudioBackendKind::Wasapi,
+                    "asio" => AudioBackendKind::Asio,
+                    "core_audio" | "coreaudio" => AudioBackendKind::CoreAudio,
+                    "alsa" => AudioBackendKind::Alsa,
+                    "jack" => AudioBackendKind::Jack,
+                    other => {
+                        return Err(ControlError::InvalidArgs(format!(
+                            "unknown backend '{}'",
+                            other
+                        )))
+                    }
+                };
+                if !self.backends.contains(&backend) {
+                    return Err(ControlError::InvalidArgs(format!(
+                        "backend '{}' is not available on this host",
+                        backend
+                    )));
+                }
+                Ok(SettingsMessage::SelectBackend(backend))
+            }
+            "settings.audio.select_asio_driver" => {
+                let name = action
+                    .args
+                    .get("driver")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected string field 'driver'".into())
+                    })?;
+                let dev = self
+                    .audio_devices
+                    .iter()
+                    .find(|d| d.name == name || d.id.0 == name)
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs(format!("ASIO driver '{}' not found", name))
+                    })?;
+                Ok(SettingsMessage::SelectAsioDriver(DeviceChoice::Device {
+                    id: dev.id.clone(),
+                    label: dev.name.clone(),
+                }))
+            }
+            "settings.audio.select_output_device" => {
+                let choice = match action.args.get("device") {
+                    None | Some(Value::Null) => DeviceChoice::None,
+                    Some(Value::String(name)) => {
+                        let dev = self
+                            .audio_devices
+                            .iter()
+                            .find(|d| d.supports_output() && (d.name == *name || d.id.0 == *name))
+                            .ok_or_else(|| {
+                                ControlError::InvalidArgs(format!(
+                                    "output device '{}' not found",
+                                    name
+                                ))
+                            })?;
+                        DeviceChoice::Device {
+                            id: dev.id.clone(),
+                            label: dev.to_string(),
+                        }
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidArgs(
+                            "expected string or null for 'device'".into(),
+                        ))
+                    }
+                };
+                Ok(SettingsMessage::SelectOutputDevice(choice))
+            }
+            "settings.audio.select_input_device" => {
+                let choice = match action.args.get("device") {
+                    None | Some(Value::Null) => DeviceChoice::None,
+                    Some(Value::String(name)) => {
+                        let dev = self
+                            .audio_devices
+                            .iter()
+                            .find(|d| d.supports_input() && (d.name == *name || d.id.0 == *name))
+                            .ok_or_else(|| {
+                                ControlError::InvalidArgs(format!(
+                                    "input device '{}' not found",
+                                    name
+                                ))
+                            })?;
+                        DeviceChoice::Device {
+                            id: dev.id.clone(),
+                            label: dev.to_string(),
+                        }
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidArgs(
+                            "expected string or null for 'device'".into(),
+                        ))
+                    }
+                };
+                Ok(SettingsMessage::SelectInputDevice(choice))
+            }
+            "settings.audio.toggle_input_channel" => {
+                let index = action
+                    .args
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected integer field 'index'".into())
+                    })? as u16;
+                let enabled = action
+                    .args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected boolean field 'enabled'".into())
+                    })?;
+                Ok(SettingsMessage::ToggleInputChannel(index, enabled))
+            }
+            "settings.audio.toggle_output_channel" => {
+                let index = action
+                    .args
+                    .get("index")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected integer field 'index'".into())
+                    })? as u16;
+                let enabled = action
+                    .args
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected boolean field 'enabled'".into())
+                    })?;
+                Ok(SettingsMessage::ToggleOutputChannel(index, enabled))
+            }
+            "settings.audio.set_sample_rate" => {
+                let rate = action
+                    .args
+                    .get("rate")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected integer field 'rate'".into())
+                    })? as u32;
+                let sr = SampleRate(rate);
+                let available = self.available_sample_rates();
+                if !available.contains(&sr) {
+                    return Err(ControlError::InvalidArgs(format!(
+                        "unsupported sample rate {}; available: {:?}",
+                        rate,
+                        available.iter().map(|r| r.0).collect::<Vec<_>>()
+                    )));
+                }
+                Ok(SettingsMessage::SelectSampleRate(sr))
+            }
+            "settings.audio.set_buffer_size" => {
+                let size = action
+                    .args
+                    .get("size")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| {
+                        ControlError::InvalidArgs("expected integer field 'size'".into())
+                    })? as u32;
+                let bs = BufferSize(size);
+                let available = self.available_buffer_sizes();
+                if !available.contains(&bs) {
+                    return Err(ControlError::InvalidArgs(format!(
+                        "unsupported buffer size {}; available: {:?}",
+                        size,
+                        available.iter().map(|b| b.0).collect::<Vec<_>>()
+                    )));
+                }
+                Ok(SettingsMessage::SelectBufferSize(bs))
+            }
+            "settings.audio.test" => Ok(SettingsMessage::TestAudio),
+            "settings.audio.refresh" => Ok(SettingsMessage::RefreshAudio),
+            "settings.midi.select_input" => {
+                let choice = match action.args.get("port") {
+                    None | Some(Value::Null) => MidiPortChoice::None,
+                    Some(Value::String(name)) => {
+                        let port = self
+                            .midi_inputs
+                            .iter()
+                            .find(|p| p.name == *name || p.id.0 == *name)
+                            .ok_or_else(|| {
+                                ControlError::InvalidArgs(format!(
+                                    "MIDI input port '{}' not found",
+                                    name
+                                ))
+                            })?;
+                        MidiPortChoice::Port {
+                            id: port.id.clone(),
+                            label: port.name.clone(),
+                        }
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidArgs(
+                            "expected string or null for 'port'".into(),
+                        ))
+                    }
+                };
+                Ok(SettingsMessage::SelectMidiInput(choice))
+            }
+            "settings.midi.select_output" => {
+                let choice = match action.args.get("port") {
+                    None | Some(Value::Null) => MidiPortChoice::None,
+                    Some(Value::String(name)) => {
+                        let port = self
+                            .midi_outputs
+                            .iter()
+                            .find(|p| p.name == *name || p.id.0 == *name)
+                            .ok_or_else(|| {
+                                ControlError::InvalidArgs(format!(
+                                    "MIDI output port '{}' not found",
+                                    name
+                                ))
+                            })?;
+                        MidiPortChoice::Port {
+                            id: port.id.clone(),
+                            label: port.name.clone(),
+                        }
+                    }
+                    _ => {
+                        return Err(ControlError::InvalidArgs(
+                            "expected string or null for 'port'".into(),
+                        ))
+                    }
+                };
+                Ok(SettingsMessage::SelectMidiOutput(choice))
+            }
+            "settings.midi.test" => Ok(SettingsMessage::TestMidi),
+            "settings.midi.clear_monitor" => Ok(SettingsMessage::ClearMidiMonitor),
+            "settings.midi.refresh" => Ok(SettingsMessage::RefreshMidi),
+            "settings.save" => Ok(SettingsMessage::Save),
+            "settings.cancel" => Ok(SettingsMessage::Cancel),
+            _ => Err(ControlError::UnknownAction(action.id)),
+        }
     }
 }
