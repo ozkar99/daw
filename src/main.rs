@@ -1,8 +1,15 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod settings;
 mod settings_store;
 
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
 use daw_control::{
-    Action, ActionSpec, ComponentDescription, ControlError, ControlGraph, Controllable,
+    Action, ActionSpec, ComponentDescription, ControlError, ControlGraph, ControlRequest,
+    ControlResponse, Controllable, IpcServerHandle,
 };
 use iced::widget::{
     button, center, center_x, column, container, mouse_area, opaque, row, rule, stack, text,
@@ -13,12 +20,54 @@ use serde_json::{json, Value};
 use settings::{SettingsMessage, SettingsState, SettingsTab};
 
 fn main() -> iced::Result {
-    iced::application(App::default, App::update, App::view)
+    iced::application(App::new, App::update, App::view)
         .title("daw")
         .theme(Theme::Dark)
         .subscription(App::subscription)
         .centered()
         .run()
+}
+
+/// Lightweight wake-up handle so non-GUI threads (CLI/IPC, timers) can ask `iced`
+/// to re-render after mutating the shared `AppState` directly.
+#[derive(Clone)]
+struct RepaintSignal {
+    sender: Arc<Mutex<Option<iced::futures::channel::mpsc::Sender<()>>>>,
+}
+
+impl Hash for RepaintSignal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.sender).hash(state);
+    }
+}
+
+impl RepaintSignal {
+    fn new() -> Self {
+        Self {
+            sender: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn notify(&self) {
+        if let Ok(mut guard) = self.sender.lock() {
+            if let Some(tx) = guard.as_mut() {
+                let _ = tx.try_send(());
+            }
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        Subscription::run_with(self.clone(), |signal| {
+            let slot = Arc::clone(&signal.sender);
+            iced::stream::channel(4, async move |tx| {
+                if let Ok(mut guard) = slot.lock() {
+                    *guard = Some(tx);
+                }
+                std::future::pending::<()>().await;
+            })
+        })
+        .map(|()| Message::Repaint)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,8 +76,10 @@ enum MenuKind {
     Settings,
 }
 
+/// Shared application state owned behind `Arc<Mutex<AppState>>` and accessed directly
+/// by both the `iced` UI and the `ControlGraph` / IPC server.
 #[derive(Default)]
-struct App {
+struct AppState {
     open_menu: Option<MenuKind>,
     active_settings: Option<SettingsTab>,
     settings_state: SettingsState,
@@ -36,6 +87,7 @@ struct App {
 
 #[derive(Debug, Clone)]
 enum Message {
+    Repaint,
     ToggleMenu(MenuKind),
     DismissMenu,
     OpenProject,
@@ -44,66 +96,228 @@ enum Message {
     Settings(SettingsMessage),
 }
 
-impl App {
-    fn update(&mut self, message: Message) -> Task<Message> {
+impl AppState {
+    /// Applies `message` synchronously to shared state.
+    /// Returns `Some((generation, delay_ms))` when a test tone timer should be scheduled.
+    fn apply(&mut self, message: Message) -> Option<(u64, u64)> {
         match message {
+            Message::Repaint => None,
             Message::ToggleMenu(menu) => {
                 self.open_menu = if self.open_menu == Some(menu) {
                     None
                 } else {
                     Some(menu)
                 };
-                Task::none()
+                None
             }
             Message::DismissMenu => {
                 self.open_menu = None;
-                Task::none()
+                None
             }
             Message::OpenProject => {
                 self.open_menu = None;
-                Task::none()
+                None
             }
             Message::SaveProject => {
                 self.open_menu = None;
-                Task::none()
+                None
             }
             Message::OpenSettings(tab) => {
                 self.open_menu = None;
                 self.active_settings = Some(tab);
                 self.settings_state.on_open(tab);
-                Task::none()
+                None
             }
             Message::Settings(msg) => match msg {
                 SettingsMessage::Save => {
-                    let task = self
-                        .settings_state
-                        .update(SettingsMessage::Save)
-                        .map(Message::Settings);
+                    let timer = self.settings_state.apply(SettingsMessage::Save);
                     self.active_settings = None;
-                    task
+                    timer
                 }
                 SettingsMessage::Cancel | SettingsMessage::Close => {
                     self.active_settings = None;
                     self.settings_state.on_close();
-                    Task::none()
+                    None
                 }
-                other => self.settings_state.update(other).map(Message::Settings),
+                other => self.settings_state.apply(other),
             },
         }
     }
 
+    fn build_control_graph(&self) -> Result<ControlGraph<AppState, Message>, ControlError> {
+        let mut graph = ControlGraph::new();
+        graph.add_node("app", self, |app| Some(app), |msg| msg)?;
+        graph.add_node(
+            "settings",
+            &self.settings_state,
+            |app| Some(&app.settings_state),
+            Message::Settings,
+        )?;
+        graph.connect("app", "settings")?;
+        Ok(graph)
+    }
+}
+
+fn spawn_test_tone_timer(
+    state: Arc<Mutex<AppState>>,
+    repaint: RepaintSignal,
+    generation: u64,
+    delay_ms: u64,
+) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        if let Ok(mut guard) = state.lock() {
+            guard.apply(Message::Settings(SettingsMessage::TestToneFinished(
+                generation,
+            )));
+        }
+        repaint.notify();
+    });
+}
+
+fn apply_shared(state: &Arc<Mutex<AppState>>, repaint: &RepaintSignal, message: Message) {
+    let timer = {
+        let mut guard = state.lock().expect("app state lock poisoned");
+        guard.apply(message)
+    };
+    if let Some((gen, delay_ms)) = timer {
+        spawn_test_tone_timer(Arc::clone(state), repaint.clone(), gen, delay_ms);
+    }
+}
+
+fn handle_control_request(
+    state: &Arc<Mutex<AppState>>,
+    graph: &ControlGraph<AppState, Message>,
+    repaint: &RepaintSignal,
+    req: ControlRequest,
+) -> ControlResponse {
+    match req {
+        ControlRequest::Discover { start, max_depth } => match graph.discover(&start, max_depth) {
+            Ok(nodes) => ControlResponse::Nodes { nodes },
+            Err(error) => ControlResponse::Error { error },
+        },
+        ControlRequest::Describe { node } => match graph.describe(&node) {
+            Ok(node) => ControlResponse::Node { node },
+            Err(error) => ControlResponse::Error { error },
+        },
+        ControlRequest::Search { query } => ControlResponse::Actions {
+            actions: graph.search(&query),
+        },
+        ControlRequest::GetState { node } => {
+            let guard = state.lock().expect("app state lock poisoned");
+            match graph.state(&guard, &node) {
+                Ok(value) => ControlResponse::State { node, state: value },
+                Err(error) => ControlResponse::Error { error },
+            }
+        }
+        ControlRequest::Execute(action) => {
+            let action_id = action.id.clone();
+            let owner = graph.owner_of(&action_id).cloned();
+
+            let (result, timer) = {
+                let mut guard = state.lock().expect("app state lock poisoned");
+                match graph.parse_action(&guard, action) {
+                    Ok(msg) => {
+                        let timer = guard.apply(msg);
+                        let updated_state = owner
+                            .as_ref()
+                            .and_then(|node_id| graph.state(&guard, node_id).ok())
+                            .unwrap_or(Value::Null);
+                        (
+                            ControlResponse::Executed {
+                                id: action_id,
+                                state: updated_state,
+                            },
+                            timer,
+                        )
+                    }
+                    Err(error) => (ControlResponse::Error { error }, None),
+                }
+            };
+
+            if let Some((gen, delay_ms)) = timer {
+                spawn_test_tone_timer(Arc::clone(state), repaint.clone(), gen, delay_ms);
+            }
+            if matches!(result, ControlResponse::Executed { .. }) {
+                repaint.notify();
+            }
+            result
+        }
+    }
+}
+
+struct App {
+    state: Arc<Mutex<AppState>>,
+    repaint: RepaintSignal,
+    _ipc: Option<IpcServerHandle>,
+}
+
+impl App {
+    fn new() -> Self {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let repaint = RepaintSignal::new();
+
+        let graph = {
+            let guard = state.lock().expect("app state lock poisoned");
+            Arc::new(
+                guard
+                    .build_control_graph()
+                    .expect("failed to build DAW control graph"),
+            )
+        };
+
+        let state_ipc = Arc::clone(&state);
+        let graph_ipc = Arc::clone(&graph);
+        let repaint_ipc = repaint.clone();
+        let ipc = match IpcServerHandle::start(move |req| {
+            handle_control_request(&state_ipc, &graph_ipc, &repaint_ipc, req)
+        }) {
+            Ok(handle) => Some(handle),
+            Err(err) => {
+                eprintln!("IPC control server disabled: {}", err);
+                None
+            }
+        };
+
+        Self {
+            state,
+            repaint,
+            _ipc: ipc,
+        }
+    }
+
+    fn update(&mut self, message: Message) -> Task<Message> {
+        if matches!(message, Message::Repaint) {
+            return Task::none();
+        }
+        apply_shared(&self.state, &self.repaint, message);
+        Task::none()
+    }
+
     fn subscription(&self) -> Subscription<Message> {
-        if self.active_settings.is_some() {
-            window::frames().map(|_| Message::Settings(SettingsMessage::MeterTick))
+        let settings_open = self
+            .state
+            .lock()
+            .map(|guard| guard.active_settings.is_some())
+            .unwrap_or(false);
+
+        let repaint_sub = self.repaint.subscription();
+        if settings_open {
+            Subscription::batch([
+                repaint_sub,
+                window::frames().map(|_| Message::Settings(SettingsMessage::MeterTick)),
+            ])
         } else {
-            Subscription::none()
+            repaint_sub
         }
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let guard = self.state.lock().expect("app state lock poisoned");
+
         let file_btn = button(center_x(text("File").size(14)))
             .width(Length::Fixed(52.0))
-            .style(if self.open_menu == Some(MenuKind::File) {
+            .style(if guard.open_menu == Some(MenuKind::File) {
                 button::primary
             } else {
                 button::subtle
@@ -112,7 +326,7 @@ impl App {
             .on_press(Message::ToggleMenu(MenuKind::File));
 
         let settings_btn = button(text("Settings").size(14))
-            .style(if self.open_menu == Some(MenuKind::Settings) {
+            .style(if guard.open_menu == Some(MenuKind::Settings) {
                 button::primary
             } else {
                 button::subtle
@@ -133,10 +347,10 @@ impl App {
 
         let mut layers = stack![base];
 
-        if let Some(tab) = self.active_settings {
+        if let Some(tab) = guard.active_settings {
             let backdrop = mouse_area(
                 container(center(opaque(
-                    self.settings_state.view(tab).map(Message::Settings),
+                    guard.settings_state.view(tab).map(Message::Settings),
                 )))
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -150,7 +364,7 @@ impl App {
             layers = layers.push(backdrop);
         }
 
-        if let Some(menu) = self.open_menu {
+        if let Some(menu) = guard.open_menu {
             let (left_offset, items) = match menu {
                 MenuKind::File => (
                     8.0,
@@ -205,7 +419,7 @@ fn menu_item<'a>(label: &'a str, msg: Message) -> Element<'a, Message> {
         .into()
 }
 
-impl Controllable for App {
+impl Controllable for AppState {
     type Event = Message;
 
     fn describe(&self) -> ComponentDescription {
@@ -244,56 +458,79 @@ impl Controllable for App {
     }
 }
 
-impl App {
-    #[allow(dead_code)]
-    fn build_control_graph(&self) -> Result<ControlGraph<App, Message>, ControlError> {
-        let mut graph = ControlGraph::new();
-        graph.add_node("app", self, |app| Some(app), |msg| msg)?;
-        graph.add_node(
-            "settings",
-            &self.settings_state,
-            |app| Some(&app.settings_state),
-            Message::Settings,
-        )?;
-        graph.connect("app", "settings")?;
-        Ok(graph)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use daw_control::NodeId;
 
     #[test]
-    fn control_graph_discovers_and_drives_settings_state() {
-        let mut app = App::default();
-        let graph = app.build_control_graph().expect("graph build failed");
+    fn shared_state_and_control_requests_drive_app_without_iced_bus() {
+        let state = Arc::new(Mutex::new(AppState::default()));
+        let graph = state
+            .lock()
+            .unwrap()
+            .build_control_graph()
+            .expect("graph build failed");
+        let repaint = RepaintSignal::new();
 
-        let discovered = graph
-            .discover(&NodeId::from("app"), 1)
-            .expect("discover failed");
-        assert_eq!(discovered.len(), 2);
-        assert_eq!(discovered[0].id, NodeId::from("app"));
-        assert_eq!(discovered[0].links, vec![NodeId::from("settings")]);
-        assert_eq!(discovered[1].id, NodeId::from("settings"));
+        // Discover graph from root
+        match handle_control_request(
+            &state,
+            &graph,
+            &repaint,
+            ControlRequest::Discover {
+                start: NodeId::from("app"),
+                max_depth: 1,
+            },
+        ) {
+            ControlResponse::Nodes { nodes } => {
+                assert_eq!(nodes.len(), 2);
+                assert_eq!(nodes[0].id, NodeId::from("app"));
+                assert_eq!(nodes[0].links, vec![NodeId::from("settings")]);
+                assert_eq!(nodes[1].id, NodeId::from("settings"));
+            }
+            other => panic!("unexpected discover response: {:?}", other),
+        }
 
-        // Open Audio Settings through the control graph -> produces native iced Message
-        let open_msg = graph
-            .parse_action(&app, Action::empty("app.settings.open_audio"))
-            .expect("open_audio parse failed");
-        let _ = app.update(open_msg);
+        // Open Audio Settings directly via ControlRequest::Execute
+        match handle_control_request(
+            &state,
+            &graph,
+            &repaint,
+            ControlRequest::Execute(Action::empty("app.settings.open_audio")),
+        ) {
+            ControlResponse::Executed { state: st, .. } => {
+                assert_eq!(st["active_settings"], "audio");
+            }
+            other => panic!("unexpected execute response: {:?}", other),
+        }
 
-        let app_state = graph.state(&app, &NodeId::from("app")).unwrap();
-        assert_eq!(app_state["active_settings"], "audio");
+        // Verify live state reflects the mutation immediately
+        match handle_control_request(
+            &state,
+            &graph,
+            &repaint,
+            ControlRequest::GetState {
+                node: NodeId::from("app"),
+            },
+        ) {
+            ControlResponse::State { state: st, .. } => {
+                assert_eq!(st["active_settings"], "audio");
+            }
+            other => panic!("unexpected state response: {:?}", other),
+        }
 
         // Close Settings cleanly so live monitoring releases hardware before test exits
-        let close_msg = graph
-            .parse_action(&app, Action::empty("app.settings.close"))
-            .expect("close parse failed");
-        let _ = app.update(close_msg);
-
-        let app_state = graph.state(&app, &NodeId::from("app")).unwrap();
-        assert_eq!(app_state["active_settings"], Value::Null);
+        match handle_control_request(
+            &state,
+            &graph,
+            &repaint,
+            ControlRequest::Execute(Action::empty("app.settings.close")),
+        ) {
+            ControlResponse::Executed { state: st, .. } => {
+                assert_eq!(st["active_settings"], Value::Null);
+            }
+            other => panic!("unexpected close response: {:?}", other),
+        }
     }
 }

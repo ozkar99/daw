@@ -804,6 +804,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "daw-cli"
+version = "0.1.0"
+dependencies = [
+ "daw-control",
+ "serde_json",
+]
+
+[[package]]
 name = "daw-control"
 version = "0.1.0"
 dependencies = [

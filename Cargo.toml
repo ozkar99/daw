@@ -5,6 +5,7 @@ members = [
     "crates/audio-settings",
     "crates/midi-settings",
     "crates/daw-control",
+    "crates/daw-cli",
 ]
 
 [package]

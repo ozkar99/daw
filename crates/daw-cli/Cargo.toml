@@ -1,0 +1,8 @@
+[package]
+name = "daw-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+daw-control = { path = "../daw-control" }
+serde_json = "1.0"

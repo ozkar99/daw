@@ -22,7 +22,7 @@ As you can see from the awful grammar on this README it was fully writing by a h
 - [x] Audio interface Integration (Windows only for now)
 - [x] Midi interface integration
 - [x] Action Definitinos
-- [ ] Cli + MCP support for discovering actions
+- [x] Cli support for discovering and executing actions
 - [ ] Support for VST
 - [ ] Support for VST3
 - [ ] Single track support
