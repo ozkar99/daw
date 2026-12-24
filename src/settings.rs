@@ -1,10 +1,4 @@
 use std::fmt;
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Waker};
-use std::time::Duration;
 
 use audio_settings::{
     validate_config_against_devices, AudioBackendKind, AudioConfig, AudioDeviceProvider,
@@ -16,7 +10,7 @@ use iced::widget::{
     button, checkbox, column, container, pick_list, progress_bar, row, rule, scrollable, space,
     text,
 };
-use iced::{Alignment, Border, Color, Element, Length, Padding, Task};
+use iced::{Alignment, Border, Color, Element, Length, Padding};
 use midi_settings::{
     MidiConfig, MidiDeviceProvider, MidiEventRecord, MidiMonitorHandle, MidiPortId, MidiPortInfo,
     MidirDeviceProvider,
@@ -436,7 +430,10 @@ impl SettingsState {
         }
     }
 
-    pub fn update(&mut self, msg: SettingsMessage) -> Task<SettingsMessage> {
+    /// Applies a settings event synchronously to state.
+    /// Returns `Some((generation, delay_ms))` when a test tone starts so the caller can
+    /// schedule `TestToneFinished(generation)` after `delay_ms` on any runtime (GUI or CLI).
+    pub fn apply(&mut self, msg: SettingsMessage) -> Option<(u64, u64)> {
         match msg {
             SettingsMessage::Save => {
                 self.save_current();
@@ -444,11 +441,11 @@ impl SettingsState {
                 self.audio_provider.stop_test_tone();
                 self.stop_monitoring();
                 self.stop_midi_monitoring();
-                Task::none()
+                None
             }
             SettingsMessage::Cancel | SettingsMessage::Close => {
                 self.on_close();
-                Task::none()
+                None
             }
             SettingsMessage::MeterTick => {
                 if let Some(ref mon) = self.monitor {
@@ -457,7 +454,7 @@ impl SettingsState {
                 if let Some(ref midi_mon) = self.midi_monitor {
                     self.midi_in_events = midi_mon.log().snapshot();
                 }
-                Task::none()
+                None
             }
             SettingsMessage::SelectBackend(backend) => {
                 self.audio_provider.stop_test_tone();
@@ -467,7 +464,7 @@ impl SettingsState {
                     self.audio_config = def;
                 }
                 self.refresh_audio();
-                Task::none()
+                None
             }
             SettingsMessage::SelectAsioDriver(choice) => {
                 self.audio_provider.stop_test_tone();
@@ -483,7 +480,7 @@ impl SettingsState {
                 self.reconcile_audio_config();
                 self.validate_audio_status();
                 self.restart_monitoring();
-                Task::none()
+                None
             }
             SettingsMessage::SelectOutputDevice(choice) => {
                 self.audio_config.output_device = match choice {
@@ -492,7 +489,7 @@ impl SettingsState {
                 };
                 self.reconcile_audio_config();
                 self.validate_audio_status();
-                Task::none()
+                None
             }
             SettingsMessage::SelectInputDevice(choice) => {
                 self.audio_config.input_device = match choice {
@@ -501,27 +498,27 @@ impl SettingsState {
                 };
                 self.validate_audio_status();
                 self.restart_monitoring();
-                Task::none()
+                None
             }
             SettingsMessage::ToggleInputChannel(index, enabled) => {
                 self.audio_config.set_input_channel_enabled(index, enabled);
                 self.validate_audio_status();
-                Task::none()
+                None
             }
             SettingsMessage::ToggleOutputChannel(index, enabled) => {
                 self.audio_config.set_output_channel_enabled(index, enabled);
                 self.validate_audio_status();
-                Task::none()
+                None
             }
             SettingsMessage::SelectSampleRate(sr) => {
                 self.audio_config.sample_rate = sr;
                 self.validate_audio_status();
-                Task::none()
+                None
             }
             SettingsMessage::SelectBufferSize(bs) => {
                 self.audio_config.buffer_size = bs;
                 self.validate_audio_status();
-                Task::none()
+                None
             }
             SettingsMessage::TestAudio => {
                 const DURATION_MS: u64 = 700;
@@ -537,16 +534,14 @@ impl SettingsState {
                         self.test_tone_gen = self.test_tone_gen.wrapping_add(1);
                         let gen = self.test_tone_gen;
                         self.audio_status = Some("Playing 440 Hz (A4) test tone...".to_string());
-                        Task::perform(sleep_ms(DURATION_MS + 250), move |_| {
-                            SettingsMessage::TestToneFinished(gen)
-                        })
+                        Some((gen, DURATION_MS + 250))
                     }
                     Err(err) => {
                         self.audio_status = Some(format!("Test tone failed: {}", err));
                         if self.audio_config.backend == AudioBackendKind::Asio {
                             self.restart_monitoring();
                         }
-                        Task::none()
+                        None
                     }
                 }
             }
@@ -558,11 +553,11 @@ impl SettingsState {
                         self.restart_monitoring();
                     }
                 }
-                Task::none()
+                None
             }
             SettingsMessage::RefreshAudio => {
                 self.refresh_audio();
-                Task::none()
+                None
             }
             SettingsMessage::SelectMidiInput(choice) => {
                 self.midi_config.enabled_inputs = match choice {
@@ -572,7 +567,7 @@ impl SettingsState {
                 self.midi_in_events.clear();
                 self.midi_status = None;
                 self.restart_midi_monitoring();
-                Task::none()
+                None
             }
             SettingsMessage::SelectMidiOutput(choice) => {
                 self.midi_config.enabled_outputs = match choice {
@@ -580,12 +575,12 @@ impl SettingsState {
                     MidiPortChoice::Port { id, .. } => vec![id],
                 };
                 self.midi_status = None;
-                Task::none()
+                None
             }
             SettingsMessage::TestMidi => {
                 let Some(port_id) = self.midi_config.enabled_outputs.first().cloned() else {
                     self.midi_status = Some("Select a MIDI output device first".to_string());
-                    return Task::none();
+                    return None;
                 };
                 match self.midi_provider.send_test_note(&port_id) {
                     Ok(records) => {
@@ -600,7 +595,7 @@ impl SettingsState {
                         self.midi_status = Some(format!("MIDI test failed: {}", err));
                     }
                 }
-                Task::none()
+                None
             }
             SettingsMessage::ClearMidiMonitor => {
                 if let Some(ref mon) = self.midi_monitor {
@@ -608,11 +603,11 @@ impl SettingsState {
                 }
                 self.midi_in_events.clear();
                 self.midi_out_events.clear();
-                Task::none()
+                None
             }
             SettingsMessage::RefreshMidi => {
                 self.refresh_midi();
-                Task::none()
+                None
             }
         }
     }
@@ -645,7 +640,7 @@ impl SettingsState {
         STANDARD_BUFFER_SIZES.iter().copied().map(BufferSize).collect()
     }
 
-    pub fn view(&self, tab: SettingsTab) -> Element<'_, SettingsMessage> {
+    pub fn view(&self, tab: SettingsTab) -> Element<'static, SettingsMessage> {
         let title = match tab {
             SettingsTab::Audio => "Audio Settings",
             SettingsTab::Midi => "MIDI Settings",
@@ -690,7 +685,7 @@ impl SettingsState {
                 .on_press(SettingsMessage::Close),
         );
 
-        let body: Element<'_, SettingsMessage> = match tab {
+        let body: Element<'static, SettingsMessage> = match tab {
             SettingsTab::Audio => self.audio_settings_view(),
             SettingsTab::Midi => self.midi_settings_view(),
         };
@@ -733,7 +728,7 @@ impl SettingsState {
         .into()
     }
 
-    fn audio_settings_view(&self) -> Element<'_, SettingsMessage> {
+    fn audio_settings_view(&self) -> Element<'static, SettingsMessage> {
         let sample_rates = self.available_sample_rates();
         let buffer_sizes = self.available_buffer_sizes();
 
@@ -794,7 +789,7 @@ impl SettingsState {
                             level_meter_bar(peak_to_meter(peak)).length(Length::Fixed(96.0));
                         let label_box = container(
                             checkbox(checked)
-                                .label(ch.name.as_str())
+                                .label(ch.name.clone())
                                 .text_size(13)
                                 .on_toggle(move |v| SettingsMessage::ToggleInputChannel(idx, v)),
                         )
@@ -819,7 +814,7 @@ impl SettingsState {
                         let checked = self.audio_config.is_output_channel_enabled(idx);
                         out_col = out_col.push(
                             checkbox(checked)
-                                .label(ch.name.as_str())
+                                .label(ch.name.clone())
                                 .text_size(13)
                                 .on_toggle(move |v| SettingsMessage::ToggleOutputChannel(idx, v)),
                         );
@@ -942,13 +937,13 @@ impl SettingsState {
         ));
 
         if let Some(status) = &self.audio_status {
-            body = body.push(text(status).size(13));
+            body = body.push(text(status.clone()).size(13));
         }
 
         body.into()
     }
 
-    fn midi_settings_view(&self) -> Element<'_, SettingsMessage> {
+    fn midi_settings_view(&self) -> Element<'static, SettingsMessage> {
         let mut input_choices = vec![MidiPortChoice::None];
         input_choices.extend(self.midi_inputs.iter().map(|p| MidiPortChoice::Port {
             id: p.id.clone(),
@@ -1001,7 +996,7 @@ impl SettingsState {
         } else {
             for ev in self.midi_in_events.iter().rev() {
                 in_log = in_log.push(
-                    text(&ev.summary)
+                    text(ev.summary.clone())
                         .size(12)
                         .color(Color::from_rgb(0.35, 0.88, 0.56)),
                 );
@@ -1024,7 +1019,7 @@ impl SettingsState {
         } else {
             for ev in self.midi_out_events.iter().rev() {
                 out_log = out_log.push(
-                    text(&ev.summary)
+                    text(ev.summary.clone())
                         .size(12)
                         .color(Color::from_rgb(0.45, 0.76, 0.98)),
                 );
@@ -1086,7 +1081,7 @@ impl SettingsState {
         .spacing(10);
 
         if let Some(status) = &self.midi_status {
-            body = body.push(text(status).size(13));
+            body = body.push(text(status.clone()).size(13));
         }
 
         body.into()
@@ -1149,47 +1144,6 @@ fn setting_row_top<'a>(
     .spacing(12)
     .align_y(Alignment::Start)
     .into()
-}
-
-fn sleep_ms(ms: u64) -> impl Future<Output = ()> {
-    struct Delay {
-        done: Arc<AtomicBool>,
-        waker: Arc<Mutex<Option<Waker>>>,
-        started: bool,
-        ms: u64,
-    }
-
-    impl Future for Delay {
-        type Output = ();
-
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-            if self.done.load(Ordering::Acquire) {
-                return Poll::Ready(());
-            }
-            *self.waker.lock().unwrap() = Some(cx.waker().clone());
-            if !self.started {
-                self.started = true;
-                let done = Arc::clone(&self.done);
-                let waker = Arc::clone(&self.waker);
-                let ms = self.ms;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(ms));
-                    done.store(true, Ordering::Release);
-                    if let Some(w) = waker.lock().unwrap().take() {
-                        w.wake();
-                    }
-                });
-            }
-            Poll::Pending
-        }
-    }
-
-    Delay {
-        done: Arc::new(AtomicBool::new(false)),
-        waker: Arc::new(Mutex::new(None)),
-        started: false,
-        ms,
-    }
 }
 
 impl Controllable for SettingsState {
