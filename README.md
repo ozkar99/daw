@@ -18,9 +18,11 @@ As you can see from the awful grammar on this README it was fully writing by a h
 
 ## Roadmap (i have no idea what i am doing, ill vibecoded stuff as needed).
 
-- [ ] Empty GUI application
-- [ ] Audio interface Integration (Windows only for now)
-- [ ] Midi interface integration
+- [x] Empty GUI application
+- [x] Audio interface Integration (Windows only for now)
+- [x] Midi interface integration
+- [x] Action Definitinos
+- [ ] Cli + MCP support for discovering actions
 - [ ] Support for VST
 - [ ] Support for VST3
 - [ ] Single track support

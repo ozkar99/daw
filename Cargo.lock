@@ -796,8 +796,17 @@ name = "daw"
 version = "0.1.0"
 dependencies = [
  "audio-settings",
+ "daw-control",
  "iced",
  "midi-settings",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "daw-control"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
 ]
